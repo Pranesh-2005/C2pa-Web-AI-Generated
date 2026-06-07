@@ -1,0 +1,446 @@
+import { createC2pa } from '@contentauth/c2pa-web/inline';
+
+let c2pa = null;
+
+(async function init() {
+  try {
+    c2pa = await createC2pa();
+  } catch (err) {
+    showError('Failed to initialize C2PA engine: ' + err.message);
+  }
+})();
+
+const KNOWN_AI_TOOLS = new Set([
+  'gpt-4o', 'gpt-4', 'gpt-3.5', 'chatgpt', 'dall-e', 'openai',
+  'adobe firefly', 'firefly',
+  'midjourney',
+  'stable diffusion', 'stability ai',
+  'imagen', 'google ai',
+  'meta ai', 'imagine',
+  'runway', 'runwayml',
+  'synthesia',
+  'anthropic',
+  'leonardo ai',
+  'ideogram',
+]);
+
+const DST_AI = 'http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia';
+
+const dropZone = document.getElementById('dropZone');
+const fileInput = document.getElementById('fileInput');
+const loadingEl = document.getElementById('loading');
+const errorEl = document.getElementById('error');
+const resultEl = document.getElementById('result');
+
+dropZone.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  dropZone.classList.add('drag-over');
+});
+
+dropZone.addEventListener('dragleave', () => {
+  dropZone.classList.remove('drag-over');
+});
+
+dropZone.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dropZone.classList.remove('drag-over');
+  const file = e.dataTransfer.files[0];
+  if (file) processFile(file);
+});
+
+fileInput.addEventListener('change', () => {
+  const file = fileInput.files[0];
+  if (file) processFile(file);
+});
+
+function showLoading() {
+  loadingEl.classList.remove('hidden');
+  errorEl.classList.add('hidden');
+  resultEl.classList.add('hidden');
+}
+
+function hideLoading() {
+  loadingEl.classList.add('hidden');
+}
+
+function showError(msg) {
+  errorEl.classList.remove('hidden');
+  errorEl.textContent = msg;
+  hideLoading();
+}
+
+async function processFile(file) {
+  showLoading();
+  try {
+    if (!c2pa) c2pa = await createC2pa();
+    const reader = await c2pa.reader.fromBlob(file.type, file);
+    if (!reader) {
+      renderNoManifest(file);
+      hideLoading();
+      return;
+    }
+    const manifestStore = await reader.manifestStore();
+    reader.free();
+    renderResult(file, manifestStore);
+  } catch (err) {
+    showError('Error reading file: ' + err.message);
+  }
+  hideLoading();
+}
+
+function getAllManifests(manifestStore) {
+  const manifests = manifestStore.manifests || {};
+  const activeUri = manifestStore.active_manifest;
+  return Object.entries(manifests).map(([uri, m]) => ({
+    uri, manifest: m, isActive: uri === activeUri,
+  }));
+}
+
+function getFirstClaimGenerator(manifest) {
+  const info = manifest.claim_generator_info || [];
+  if (info.length > 0) return info[0].name || null;
+  return manifest.claim_generator || null;
+}
+
+function getActions(manifest) {
+  const assertions = manifest.assertions || [];
+  for (const a of assertions) {
+    if (a.label === 'c2pa.actions.v2' && a.data && a.data.actions) {
+      return a.data.actions;
+    }
+  }
+  return [];
+}
+
+function matchToolName(name) {
+  if (!name) return false;
+  const lower = name.toLowerCase();
+  for (const tool of KNOWN_AI_TOOLS) {
+    if (lower.includes(tool)) return true;
+  }
+  return false;
+}
+
+function isAIGenerated(manifestStore) {
+  const all = getAllManifests(manifestStore);
+  for (const { manifest } of all) {
+    const actions = getActions(manifest);
+    for (const action of actions) {
+      const dst = action.digitalSourceType || '';
+      if (dst === DST_AI || dst === 'trainedAlgorithmicMedia') return true;
+    }
+    if (matchToolName(getFirstClaimGenerator(manifest))) return true;
+    for (const action of actions) {
+      const agent = action.softwareAgent;
+      if (agent) {
+        const name = typeof agent === 'string' ? agent : (agent.name || '');
+        if (matchToolName(name)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function getAIDetectionSignals(manifestStore) {
+  const signals = [];
+  const all = getAllManifests(manifestStore);
+  for (const { uri, manifest, isActive } of all) {
+    const actions = getActions(manifest);
+    for (const action of actions) {
+      const dst = action.digitalSourceType || '';
+      if (dst === DST_AI || dst === 'trainedAlgorithmicMedia') {
+        signals.push({
+          type: 'digitalSourceType',
+          label: 'Declared AI-generated via digital source type',
+          detail: 'The manifest explicitly marks this as trained algorithmic media',
+          isActive,
+        });
+      }
+      const agent = action.softwareAgent;
+      if (agent) {
+        const name = typeof agent === 'string' ? agent : (agent.name || '');
+        if (matchToolName(name)) {
+          signals.push({
+            type: 'softwareAgent',
+            label: `Created with ${name}`,
+            detail: `Software agent is a known AI generation tool`,
+            isActive,
+          });
+        }
+      }
+    }
+    const gen = getFirstClaimGenerator(manifest);
+    if (matchToolName(gen)) {
+      signals.push({
+        type: 'claimGenerator',
+        label: `Generated by ${gen}`,
+        detail: `Claim generator is a known AI tool`,
+        isActive,
+      });
+    }
+  }
+  return signals;
+}
+
+function getProvenanceChain(manifestStore) {
+  const all = getAllManifests(manifestStore);
+  const chain = [];
+  const visited = new Set();
+
+  function findIngredientManifests(manifest) {
+    const ingredients = manifest.ingredients || [];
+    const refs = [];
+    for (const ing of ingredients) {
+      if (ing.active_manifest && manifestStore.manifests[ing.active_manifest]) {
+        refs.push(ing.active_manifest);
+      }
+    }
+    return refs;
+  }
+
+  function walk(uri, depth) {
+    if (visited.has(uri)) return;
+    visited.add(uri);
+    const entry = all.find(e => e.uri === uri);
+    if (!entry) return;
+    chain.push({ ...entry, depth });
+    for (const ref of findIngredientManifests(entry.manifest)) {
+      walk(ref, depth + 1);
+    }
+  }
+
+  if (manifestStore.active_manifest) {
+    walk(manifestStore.active_manifest, 0);
+  } else {
+    for (const { uri, manifest, isActive } of all) {
+      if (!visited.has(uri)) chain.push({ uri, manifest, isActive, depth: 0 });
+    }
+  }
+  return chain;
+}
+
+function getSigner(manifest) {
+  const sig = manifest.signature_info || {};
+  return sig.common_name || sig.issuer || null;
+}
+
+function getValidationInfo(manifestStore) {
+  const vr = manifestStore.validation_results || {};
+  const am = vr.activeManifest || {};
+  const failures = am.failure || [];
+  const successes = am.success || [];
+  const signatureValid = successes.some(s => s.code === 'claimSignature.validated');
+  const insideValidity = successes.some(s => s.code === 'claimSignature.insideValidity');
+  const dataHashMatch = successes.some(s => s.code === 'assertion.dataHash.match');
+  return {
+    signatureValid: signatureValid || insideValidity,
+    dataHashMatch,
+    validationState: manifestStore.validation_state,
+    hasFailure: failures.length > 0,
+    failures,
+  };
+}
+
+function escapeHtml(str) {
+  if (str == null) return '';
+  const div = document.createElement('div');
+  div.textContent = str;
+  return div.innerHTML;
+}
+
+/* ============== RENDER FUNCTIONS ============== */
+
+function formatFileSize(bytes) {
+  if (!bytes) return null;
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  let size = bytes;
+  while (size >= 1024 && i < units.length - 1) {
+    size /= 1024;
+    i++;
+  }
+  return `${size.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function renderResult(file, manifestStore) {
+  const aiGenerated = isAIGenerated(manifestStore);
+  const signals = getAIDetectionSignals(manifestStore);
+  const chain = getProvenanceChain(manifestStore);
+  const validation = getValidationInfo(manifestStore);
+  const objectUrl = URL.createObjectURL(file);
+
+  const activeUri = manifestStore.active_manifest;
+  const activeManifest = manifestStore.manifests[activeUri];
+  const signer = activeManifest ? getSigner(activeManifest) : null;
+  const gen = activeManifest ? getFirstClaimGenerator(activeManifest) : null;
+  const format = (activeManifest && activeManifest.format) || file.type || 'Unknown';
+
+  resultEl.classList.remove('hidden');
+  resultEl.innerHTML = `
+    <div class="result-card">
+      <div class="result-image-preview">
+        <img src="${escapeHtml(objectUrl)}" alt="${escapeHtml(file.name)}" />
+      </div>
+      <div class="result-body">
+        ${renderVerdictBadge(aiGenerated, manifestStore)}
+
+        <div class="info-grid">
+          <div class="info-row"><span class="info-label">File</span><span class="info-value file-name">${escapeHtml(file.name)}</span></div>
+          ${format ? `<div class="info-row"><span class="info-label">Format</span><span class="info-value">${escapeHtml(format)}</span></div>` : ''}
+          ${gen ? `<div class="info-row"><span class="info-label">Generator</span><span class="info-value">${escapeHtml(gen)}</span></div>` : ''}
+          ${signer ? `<div class="info-row"><span class="info-label">Signed by</span><span class="info-value">${escapeHtml(signer)}</span></div>` : ''}
+          <div class="info-row"><span class="info-label">Validation</span><span class="info-value">${escapeHtml(validation.validationState || 'Unknown')}</span></div>
+        </div>
+
+        ${aiGenerated && signals.length > 0 ? renderSignalsSection(signals) : ''}
+
+        ${renderChainSection(chain, manifestStore)}
+
+        <hr class="result-divider" />
+
+        ${renderValidationSection(validation)}
+
+        <hr class="result-divider" />
+
+        <button class="json-toggle" id="jsonToggle">View Raw Manifest JSON</button>
+        <div class="json-content" id="jsonContent">${escapeHtml(JSON.stringify(manifestStore, null, 2))}</div>
+      </div>
+    </div>
+  `;
+
+  const jt = document.getElementById('jsonToggle');
+  const jc = document.getElementById('jsonContent');
+  jt.addEventListener('click', () => {
+    jt.classList.toggle('open');
+    jc.classList.toggle('open');
+  });
+}
+
+function renderVerdictBadge(aiGenerated, manifestStore) {
+  const has = manifestStore && manifestStore.manifests && Object.keys(manifestStore.manifests).length > 0;
+  if (!has) return '<div class="verdict-badge no-manifest">No C2PA Manifest</div>';
+  if (aiGenerated) {
+    return '<div class="verdict-badge ai">AI Generated</div>';
+  }
+  return '<div class="verdict-badge not-ai">Not Detected as AI</div>';
+}
+
+function renderSignalsSection(signals) {
+  const items = signals.map(s => `
+    <div class="signal-item">
+      <svg class="signal-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>
+      </svg>
+      <div>
+        <div class="signal-label">${escapeHtml(s.label)}</div>
+        <div class="signal-source">${escapeHtml(s.detail)}</div>
+      </div>
+    </div>
+  `).join('');
+
+  return `
+    <div class="section-header">Detection Signals</div>
+    <div class="detection-signals">${items}</div>
+  `;
+}
+
+function renderChainSection(chain, manifestStore) {
+  if (chain.length === 0) return '';
+
+  const nodes = chain.map(({ uri, manifest, isActive, depth }) => {
+    const title = manifest.title || 'Untitled';
+    const gen = getFirstClaimGenerator(manifest) || 'Unknown';
+    const signer = getSigner(manifest);
+    const actions = getManifestActionsSummary(manifest);
+    const ai = isAIGenerated({ manifests: { [uri]: manifest }, active_manifest: uri });
+
+    const actionTags = actions.length > 0
+      ? `<div class="chain-node-actions">${actions.map(a => `<span class="action-tag">${escapeHtml(a)}</span>`).join('')}</div>`
+      : '';
+
+    return `
+      <div class="chain-node">
+        <div class="chain-connector">
+          <div class="chain-dot${ai ? ' ai-dot' : ''}"></div>
+          <div class="chain-line"></div>
+        </div>
+        <div class="chain-body">
+          <div class="chain-body-header">
+            <span class="chain-node-title">${escapeHtml(title)}${isActive ? ' <span style="color:var(--ink-3);font-weight:400">(active)</span>' : ''}</span>
+            ${ai ? '<span class="chain-node-ai-tag">AI</span>' : ''}
+          </div>
+          <div class="chain-node-meta">
+            ${escapeHtml(gen)}${signer ? ` · ${escapeHtml(signer)}` : ''}
+          </div>
+          ${actionTags}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <div class="section-header">Provenance Chain</div>
+    <div class="provenance-chain">${nodes}</div>
+  `;
+}
+
+function getManifestActionsSummary(manifest) {
+  return getActions(manifest).map(a => a.action.replace('c2pa.', ''));
+}
+
+function renderValidationSection(validation) {
+  const checks = [
+    { label: 'Signature Valid', pass: validation.signatureValid },
+    { label: 'Data Hash Valid', pass: validation.dataHashMatch },
+  ];
+
+  const items = checks.map(c => {
+    const cls = c.pass ? 'pass' : 'fail';
+    const icon = c.pass
+      ? '<svg class="check-icon pass" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>'
+      : '<svg class="check-icon fail" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+    return `<div class="validation-check">${icon}<span>${escapeHtml(c.label)}</span></div>`;
+  }).join('');
+
+  let failuresHtml = '';
+  if (validation.hasFailure) {
+    for (const f of validation.failures) {
+      failuresHtml += `<div class="validation-check"><svg class="check-icon warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span style="color:var(--ink-2)">${escapeHtml(f.code)}</span></div>`;
+    }
+  }
+
+  return `
+    <div class="validation-section">
+      <div class="section-header">Validation</div>
+      <div class="validation-checks">
+        ${items}
+        ${failuresHtml}
+      </div>
+      <div class="validation-state">State: ${escapeHtml(validation.validationState || 'Unknown')}</div>
+    </div>
+  `;
+}
+
+function renderNoManifest(file) {
+  const objectUrl = URL.createObjectURL(file);
+  resultEl.classList.remove('hidden');
+  resultEl.innerHTML = `
+    <div class="result-card">
+      <div class="result-image-preview">
+        <img src="${escapeHtml(objectUrl)}" alt="${escapeHtml(file.name)}" />
+      </div>
+      <div class="result-body">
+        <div class="verdict-badge no-manifest">No C2PA Manifest</div>
+        <div class="no-manifest-body">
+          <p>No Content Credentials found in <strong>${escapeHtml(file.name)}</strong>.</p>
+          <p>This image does not contain a C2PA provenance manifest, so its origin cannot be verified.</p>
+        </div>
+        <div class="no-manifest-reasons">
+          <p>The image was created in software without C2PA support</p>
+          <p>The metadata was stripped during editing or sharing</p>
+          <p>The file format does not support C2PA embedding</p>
+        </div>
+      </div>
+    </div>
+  `;
+}
